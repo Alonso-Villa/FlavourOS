@@ -1,0 +1,1338 @@
+rules_version = '2';
+
+// =============================================================================
+// FlavourOS Firestore security model
+// =============================================================================
+//
+// Public menus and table-order APIs use the Firebase Admin SDK. Anonymous
+// browsers therefore need no direct Firestore access.
+//
+// Server-controlled data:
+// - subscription and Stripe Connect state
+// - online-payment amounts, provider identifiers, and payment status
+// - webhook/idempotency records and audit logs
+// - queued transactional email documents
+//
+// Client-managed data is scoped to the authenticated restaurant owner or to a
+// server-created restaurants/{restaurantId}/members/{uid} membership document.
+// Sensitive identity, subscription, ownership, and payment fields are immutable
+// from browser SDKs.
+//
+// Existing monetary fields such as dishes.price and restaurantOrders.subtotal
+// are legacy major-unit numbers. New restaurantOrders.amounts values are
+// integer minor units and remain server-controlled.
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // -------------------------------------------------------------------------
+    // Shared validation and authorization helpers
+    // -------------------------------------------------------------------------
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function validString(value, minLength, maxLength) {
+      return value is string
+        && value.size() >= minLength
+        && value.size() <= maxLength;
+    }
+
+    function validOptionalString(data, field, maxLength) {
+      return !(field in data)
+        || (data[field] is string && data[field].size() <= maxLength);
+    }
+
+    function validDate(value) {
+      return value is timestamp
+        || (value is string && value.size() > 0 && value.size() <= 64);
+    }
+
+    function validOptionalDate(data, field) {
+      return !(field in data) || validDate(data[field]);
+    }
+
+    function restaurantExists(restaurantId) {
+      return exists(
+        /databases/$(database)/documents/restaurants/$(restaurantId)
+      );
+    }
+
+    function isRestaurantOwner(restaurantId) {
+      return isSignedIn()
+        && restaurantExists(restaurantId)
+        && get(
+          /databases/$(database)/documents/restaurants/$(restaurantId)
+        ).data.ownerId == request.auth.uid;
+    }
+
+    function isRestaurantOwnerAfter(restaurantId) {
+      return isSignedIn()
+        && existsAfter(
+          /databases/$(database)/documents/restaurants/$(restaurantId)
+        )
+        && getAfter(
+          /databases/$(database)/documents/restaurants/$(restaurantId)
+        ).data.ownerId == request.auth.uid;
+    }
+
+    function isActiveRestaurantMember(restaurantId) {
+      return isSignedIn()
+        && exists(
+          /databases/$(database)/documents/restaurants/$(restaurantId)/members/$(request.auth.uid)
+        )
+        && get(
+          /databases/$(database)/documents/restaurants/$(restaurantId)/members/$(request.auth.uid)
+        ).data.status == "active";
+    }
+
+    function memberHasAnyPermission(restaurantId, permissions) {
+      return isActiveRestaurantMember(restaurantId)
+        && get(
+          /databases/$(database)/documents/restaurants/$(restaurantId)/members/$(request.auth.uid)
+        ).data.permissions is list
+        && get(
+          /databases/$(database)/documents/restaurants/$(restaurantId)/members/$(request.auth.uid)
+        ).data.permissions.hasAny(permissions);
+    }
+
+    function hasRestaurantAccess(restaurantId) {
+      return isRestaurantOwner(restaurantId)
+        || isActiveRestaurantMember(restaurantId);
+    }
+
+    function canManageRestaurant(restaurantId) {
+      return isRestaurantOwner(restaurantId)
+        || memberHasAnyPermission(
+          restaurantId,
+          ["manage_everything", "manage_restaurant", "manage_branding"]
+        );
+    }
+
+    function canManageMenu(restaurantId) {
+      return isRestaurantOwner(restaurantId)
+        || memberHasAnyPermission(
+          restaurantId,
+          [
+            "manage_everything",
+            "manage_menu",
+            "manage_dishes",
+            "manage_categories",
+            "manage_availability",
+            "manage_specials"
+          ]
+        );
+    }
+
+    function canManageOrders(restaurantId) {
+      return isRestaurantOwner(restaurantId)
+        || memberHasAnyPermission(
+          restaurantId,
+          ["manage_everything", "manage_orders"]
+        );
+    }
+
+    function canManagePromotions(restaurantId) {
+      return isRestaurantOwner(restaurantId)
+        || memberHasAnyPermission(
+          restaurantId,
+          ["manage_everything", "manage_specials", "manage_orders"]
+        );
+    }
+
+    function canViewAnalytics(restaurantId) {
+      return isRestaurantOwner(restaurantId)
+        || memberHasAnyPermission(
+          restaurantId,
+          ["manage_everything", "manage_analytics", "view_revenue"]
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // User profiles
+    // -------------------------------------------------------------------------
+
+    function validUserProfile(data, userId) {
+      return data.keys().hasOnly([
+          "id",
+          "email",
+          "displayName",
+          "plan",
+          "role",
+          "restaurantIds",
+          "partnerId",
+          "permissions",
+          "stripeCustomerId",
+          "storageUsedBytes",
+          "createdAt",
+          "updatedAt"
+        ])
+        && data.keys().hasAll([
+          "id",
+          "email",
+          "displayName",
+          "plan",
+          "role",
+          "restaurantIds",
+          "permissions",
+          "createdAt"
+        ])
+        && data.id == userId
+        && validString(data.email, 0, 320)
+        && validString(data.displayName, 0, 120)
+        && data.plan in ["Starter", "Growth", "Premium", "Partner", "Enterprise"]
+        && data.role in [
+          "SUPER_ADMIN",
+          "PARTNER",
+          "OWNER",
+          "DELEGATE",
+          "MANAGER",
+          "STAFF"
+        ]
+        && data.restaurantIds is list
+        && data.restaurantIds.size() <= 100
+        && data.permissions is list
+        && data.permissions.size() <= 100
+        && validOptionalString(data, "partnerId", 160)
+        && validOptionalString(data, "stripeCustomerId", 160)
+        && (!("storageUsedBytes" in data)
+          || (data.storageUsedBytes is number
+            && data.storageUsedBytes >= 0
+            && data.storageUsedBytes <= 10000000000000))
+        && validDate(data.createdAt)
+        && validOptionalDate(data, "updatedAt");
+    }
+
+    function authEmailMatches(profileEmail) {
+      return !("email" in request.auth.token)
+        || request.auth.token.email == profileEmail;
+    }
+
+    function validStarterProfileCreate(userId) {
+      return validUserProfile(request.resource.data, userId)
+        && request.resource.data.plan == "Starter"
+        && request.resource.data.role == "OWNER"
+        && request.resource.data.restaurantIds.size() == 0
+        && request.resource.data.permissions.size() == 0
+        && !("partnerId" in request.resource.data)
+        && !("stripeCustomerId" in request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && authEmailMatches(request.resource.data.email);
+    }
+
+    function validInitialRestaurantLink(userId) {
+      let expectedRestaurantId = "restaurant_" + userId;
+      return resource.data.restaurantIds.size() == 0
+        && request.resource.data.restaurantIds == [expectedRestaurantId]
+        && existsAfter(
+          /databases/$(database)/documents/restaurants/$(expectedRestaurantId)
+        )
+        && getAfter(
+          /databases/$(database)/documents/restaurants/$(expectedRestaurantId)
+        ).data.ownerId == userId;
+    }
+
+    function validUserProfileUpdate(userId) {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return changed.hasOnly([
+          "email",
+          "displayName",
+          "restaurantIds",
+          "updatedAt"
+        ])
+        && request.resource.data.id == userId
+        && validString(request.resource.data.email, 0, 320)
+        && validString(request.resource.data.displayName, 0, 120)
+        && request.resource.data.restaurantIds is list
+        && request.resource.data.restaurantIds.size() <= 100
+        && request.resource.data.plan == resource.data.plan
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.permissions == resource.data.permissions
+        && request.resource.data.get("partnerId", null)
+          == resource.data.get("partnerId", null)
+        && request.resource.data.get("stripeCustomerId", null)
+          == resource.data.get("stripeCustomerId", null)
+        && authEmailMatches(request.resource.data.email)
+        && (
+          !changed.hasAny(["restaurantIds"])
+          || validInitialRestaurantLink(userId)
+        );
+    }
+
+    match /users/{userId} {
+      allow read: if isSignedIn() && request.auth.uid == userId;
+      allow create: if isSignedIn()
+        && request.auth.uid == userId
+        && validStarterProfileCreate(userId);
+      allow update: if isSignedIn()
+        && request.auth.uid == userId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "email",
+          "displayName",
+          "restaurantIds",
+          "updatedAt"
+        ])
+        && validUserProfileUpdate(userId);
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Restaurants and server-controlled memberships
+    // -------------------------------------------------------------------------
+
+    function validRestaurantLinks(links) {
+      return links is list
+        && links.size() <= 8;
+    }
+
+    function validRestaurant(data, restaurantId) {
+      return data.keys().hasOnly([
+          "id",
+          "ownerId",
+          "partnerId",
+          "slug",
+          "name",
+          "logo",
+          "coverImage",
+          "coverVideo",
+          "primaryColor",
+          "secondaryColor",
+          "backgroundColor",
+          "titleColor",
+          "subtitleColor",
+          "buttonColor",
+          "containerColor",
+          "fontFamily",
+          "menuStyle",
+          "description",
+          "socialLinks",
+          "actionLinks",
+          "plan",
+          "subscriptionPlan",
+          "subscriptionStatus",
+          "locationId",
+          "defaultCurrency",
+          "ordering",
+          "tax",
+          "serviceFeeBps",
+          "stripeConnect",
+          "publicPaymentConfig",
+          "storageUsedBytes",
+          "isActive",
+          "createdAt",
+          "updatedAt"
+        ])
+        && data.keys().hasAll([
+          "id",
+          "ownerId",
+          "slug",
+          "name",
+          "logo",
+          "coverImage",
+          "primaryColor",
+          "secondaryColor",
+          "fontFamily",
+          "menuStyle",
+          "description",
+          "plan",
+          "isActive",
+          "createdAt",
+          "updatedAt"
+        ])
+        && data.id == restaurantId
+        && validString(data.ownerId, 1, 160)
+        && validOptionalString(data, "partnerId", 160)
+        && validString(data.slug, 1, 160)
+        && validString(data.name, 1, 160)
+        && validString(data.logo, 0, 2048)
+        && validString(data.coverImage, 0, 2048)
+        && validOptionalString(data, "coverVideo", 2048)
+        && validString(data.primaryColor, 1, 64)
+        && validString(data.secondaryColor, 1, 64)
+        && validOptionalString(data, "backgroundColor", 64)
+        && validOptionalString(data, "titleColor", 64)
+        && validOptionalString(data, "subtitleColor", 64)
+        && validOptionalString(data, "buttonColor", 64)
+        && validOptionalString(data, "containerColor", 64)
+        && validString(data.fontFamily, 1, 120)
+        && data.menuStyle in ["editorial", "minimal", "immersive"]
+        && validString(data.description, 0, 5000)
+        && (!("socialLinks" in data)
+          || (data.socialLinks is map
+            && data.socialLinks.size() <= 4
+            && data.socialLinks.keys().hasOnly([
+              "instagram",
+              "facebook",
+              "linkedin",
+              "custom"
+            ])
+            && data.socialLinks.instagram is string
+            && data.socialLinks.instagram.size() <= 2048
+            && data.socialLinks.facebook is string
+            && data.socialLinks.facebook.size() <= 2048
+            && data.socialLinks.linkedin is string
+            && data.socialLinks.linkedin.size() <= 2048
+            && validRestaurantLinks(data.socialLinks.custom)))
+        && (!("actionLinks" in data)
+          || validRestaurantLinks(data.actionLinks))
+        && data.plan in ["Starter", "Growth", "Premium", "Partner", "Enterprise"]
+        && (!("subscriptionPlan" in data)
+          || data.subscriptionPlan in [
+            "Starter",
+            "Growth",
+            "Premium",
+            "Partner",
+            "Enterprise"
+          ])
+        && (!("subscriptionStatus" in data)
+          || data.subscriptionStatus in [
+            "trialing",
+            "active",
+            "past_due",
+            "canceled",
+            "incomplete",
+            "unpaid"
+          ])
+        && validOptionalString(data, "locationId", 160)
+        && validOptionalString(data, "defaultCurrency", 8)
+        && (!("ordering" in data)
+          || (data.ordering is map && data.ordering.size() <= 6))
+        && (!("tax" in data)
+          || (data.tax is map && data.tax.size() <= 6))
+        && (!("serviceFeeBps" in data)
+          || (data.serviceFeeBps is int
+            && data.serviceFeeBps >= 0
+            && data.serviceFeeBps <= 10000))
+        && (!("stripeConnect" in data)
+          || (data.stripeConnect is map && data.stripeConnect.size() <= 30))
+        && (!("publicPaymentConfig" in data)
+          || (data.publicPaymentConfig is map
+            && data.publicPaymentConfig.size() <= 10))
+        && (!("storageUsedBytes" in data)
+          || (data.storageUsedBytes is number
+            && data.storageUsedBytes >= 0
+            && data.storageUsedBytes <= 10000000000000))
+        && data.isActive is bool
+        && validDate(data.createdAt)
+        && validDate(data.updatedAt);
+    }
+
+    function validInitialRestaurantCreate(restaurantId) {
+      let profile = getAfter(
+        /databases/$(database)/documents/users/$(request.auth.uid)
+      ).data;
+      return restaurantId == "restaurant_" + request.auth.uid
+        && validRestaurant(request.resource.data, restaurantId)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.plan == profile.plan
+        && (!("subscriptionPlan" in request.resource.data)
+          || request.resource.data.subscriptionPlan == profile.plan)
+        && request.resource.data.isActive == true
+        && !("partnerId" in request.resource.data)
+        && !("stripeConnect" in request.resource.data)
+        && !("publicPaymentConfig" in request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && profile.restaurantIds == [restaurantId];
+    }
+
+    function validRestaurantSocialLinks(socialLinks) {
+      return socialLinks is map
+        && socialLinks.size() <= 4
+        && socialLinks.keys().hasOnly([
+          "instagram",
+          "facebook",
+          "linkedin",
+          "custom"
+        ])
+        && socialLinks.instagram is string
+        && socialLinks.instagram.size() <= 2048
+        && socialLinks.facebook is string
+        && socialLinks.facebook.size() <= 2048
+        && socialLinks.linkedin is string
+        && socialLinks.linkedin.size() <= 2048
+        && validRestaurantLinks(socialLinks.custom);
+    }
+
+    function validRestaurantContentUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return changed.hasOnly([
+          "slug",
+          "name",
+          "logo",
+          "coverImage",
+          "coverVideo",
+          "primaryColor",
+          "secondaryColor",
+          "backgroundColor",
+          "titleColor",
+          "subtitleColor",
+          "buttonColor",
+          "containerColor",
+          "fontFamily",
+          "menuStyle",
+          "description",
+          "socialLinks",
+          "actionLinks",
+          "updatedAt"
+        ])
+        && (!changed.hasAny(["slug"])
+          || validString(request.resource.data.slug, 1, 160))
+        && (!changed.hasAny(["name"])
+          || validString(request.resource.data.name, 1, 160))
+        && (!changed.hasAny(["logo"])
+          || validString(request.resource.data.logo, 0, 2048))
+        && (!changed.hasAny(["coverImage"])
+          || validString(request.resource.data.coverImage, 0, 2048))
+        && (!changed.hasAny(["coverVideo"])
+          || validOptionalString(request.resource.data, "coverVideo", 2048))
+        && (!changed.hasAny(["primaryColor"])
+          || validString(request.resource.data.primaryColor, 1, 64))
+        && (!changed.hasAny(["secondaryColor"])
+          || validString(request.resource.data.secondaryColor, 1, 64))
+        && (!changed.hasAny(["backgroundColor"])
+          || validOptionalString(request.resource.data, "backgroundColor", 64))
+        && (!changed.hasAny(["titleColor"])
+          || validOptionalString(request.resource.data, "titleColor", 64))
+        && (!changed.hasAny(["subtitleColor"])
+          || validOptionalString(request.resource.data, "subtitleColor", 64))
+        && (!changed.hasAny(["buttonColor"])
+          || validOptionalString(request.resource.data, "buttonColor", 64))
+        && (!changed.hasAny(["containerColor"])
+          || validOptionalString(request.resource.data, "containerColor", 64))
+        && (!changed.hasAny(["fontFamily"])
+          || validString(request.resource.data.fontFamily, 1, 120))
+        && (!changed.hasAny(["menuStyle"])
+          || request.resource.data.menuStyle in [
+            "editorial",
+            "minimal",
+            "immersive"
+          ])
+        && (!changed.hasAny(["description"])
+          || validString(request.resource.data.description, 0, 5000))
+        && (!changed.hasAny(["socialLinks"])
+          || validRestaurantSocialLinks(request.resource.data.socialLinks))
+        && (!changed.hasAny(["actionLinks"])
+          || validRestaurantLinks(request.resource.data.actionLinks))
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    function validStorageUsageUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let previous = resource.data.get("storageUsedBytes", 0);
+      let next = request.resource.data.get("storageUsedBytes", 0);
+      return changed.hasOnly(["storageUsedBytes", "updatedAt"])
+        && next is number
+        && next >= previous
+        && next - previous <= 500000000
+        && (
+          !changed.hasAny(["updatedAt"])
+          || request.resource.data.updatedAt == request.time
+        );
+    }
+
+    match /restaurants/{restaurantId} {
+      allow get: if hasRestaurantAccess(restaurantId);
+      // The browser lists only restaurants it owns. Delegated restaurants are
+      // fetched by exact document ID after the server creates a membership.
+      allow list: if isSignedIn()
+        && resource.data.ownerId == request.auth.uid;
+      allow create: if isSignedIn()
+        && validInitialRestaurantCreate(restaurantId);
+      allow update: if canManageRestaurant(restaurantId)
+        && (
+          validRestaurantContentUpdate()
+          || validStorageUsageUpdate()
+        );
+      allow delete: if false;
+
+      match /members/{memberId} {
+        allow read: if isRestaurantOwner(restaurantId)
+          || (isSignedIn() && request.auth.uid == memberId);
+        allow write: if false;
+      }
+
+      match /auditLogs/{logId} {
+        allow read, write: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Menu content
+    // -------------------------------------------------------------------------
+
+    function validCategory(data, categoryId) {
+      return data.keys().hasOnly([
+          "id",
+          "restaurantId",
+          "name",
+          "description",
+          "sortOrder",
+          "isVisible",
+          "createdAt"
+        ])
+        && data.keys().hasAll([
+          "restaurantId",
+          "name",
+          "description",
+          "sortOrder",
+          "isVisible",
+          "createdAt"
+        ])
+        && (!("id" in data) || data.id == categoryId)
+        && validString(data.restaurantId, 1, 160)
+        && validString(data.name, 1, 160)
+        && validString(data.description, 0, 3000)
+        && data.sortOrder is int
+        && data.sortOrder >= 0
+        && data.sortOrder <= 100000
+        && data.isVisible is bool
+        && validDate(data.createdAt);
+    }
+
+    match /categories/{categoryId} {
+      allow read: if hasRestaurantAccess(resource.data.restaurantId);
+      allow create: if (
+          canManageMenu(request.resource.data.restaurantId)
+          || isRestaurantOwnerAfter(request.resource.data.restaurantId)
+        )
+        && validCategory(request.resource.data, categoryId)
+        && request.resource.data.createdAt == request.time;
+      allow update: if canManageMenu(resource.data.restaurantId)
+        && validCategory(request.resource.data, categoryId)
+        && request.resource.data.restaurantId == resource.data.restaurantId
+        && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if canManageMenu(resource.data.restaurantId);
+    }
+
+    function validDish(data, dishId) {
+      return data.keys().hasOnly([
+          "id",
+          "restaurantId",
+          "categoryId",
+          "name",
+          "subtitle",
+          "description",
+          "imageUrl",
+          "videoUrl",
+          "price",
+          "isAvailable",
+          "isFeatured",
+          "sortOrder",
+          "createdAt"
+        ])
+        && data.keys().hasAll([
+          "restaurantId",
+          "categoryId",
+          "name",
+          "subtitle",
+          "description",
+          "imageUrl",
+          "videoUrl",
+          "price",
+          "isAvailable",
+          "isFeatured",
+          "sortOrder",
+          "createdAt"
+        ])
+        && (!("id" in data) || data.id == dishId)
+        && validString(data.restaurantId, 1, 160)
+        && validString(data.categoryId, 1, 160)
+        && validString(data.name, 1, 160)
+        && validString(data.subtitle, 0, 500)
+        && validString(data.description, 0, 5000)
+        && validString(data.imageUrl, 0, 2048)
+        && validString(data.videoUrl, 0, 2048)
+        && data.price is number
+        && data.price >= 0
+        && data.price <= 10000000
+        && data.isAvailable is bool
+        && data.isFeatured is bool
+        && data.sortOrder is int
+        && data.sortOrder >= 0
+        && data.sortOrder <= 100000
+        && validDate(data.createdAt);
+    }
+
+    match /dishes/{dishId} {
+      allow read: if hasRestaurantAccess(resource.data.restaurantId);
+      allow create: if (
+          canManageMenu(request.resource.data.restaurantId)
+          || isRestaurantOwnerAfter(request.resource.data.restaurantId)
+        )
+        && validDish(request.resource.data, dishId)
+        && request.resource.data.createdAt == request.time;
+      allow update: if canManageMenu(resource.data.restaurantId)
+        && validDish(request.resource.data, dishId)
+        && request.resource.data.restaurantId == resource.data.restaurantId
+        && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if canManageMenu(resource.data.restaurantId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Tables, promotions, service, customers, and operations
+    // -------------------------------------------------------------------------
+
+    function validRestaurantTable(data, tableId) {
+      return data.keys().hasOnly([
+          "id",
+          "restaurantId",
+          "name",
+          "code",
+          "seats",
+          "isActive",
+          "createdAt",
+          "updatedAt"
+        ])
+        && data.keys().hasAll([
+          "restaurantId",
+          "name",
+          "code",
+          "seats",
+          "isActive",
+          "createdAt"
+        ])
+        && (!("id" in data) || data.id == tableId)
+        && validString(data.restaurantId, 1, 160)
+        && validString(data.name, 1, 120)
+        && validString(data.code, 8, 160)
+        && data.seats is int
+        && data.seats >= 1
+        && data.seats <= 1000
+        && data.isActive is bool
+        && validDate(data.createdAt)
+        && validOptionalDate(data, "updatedAt");
+    }
+
+    match /restaurantTables/{tableId} {
+      allow read: if hasRestaurantAccess(resource.data.restaurantId);
+      allow create: if canManageOrders(request.resource.data.restaurantId)
+        && validRestaurantTable(request.resource.data, tableId)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.get("updatedAt", request.time) == request.time;
+      allow update: if request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(["name", "seats", "isActive", "updatedAt"])
+        && canManageOrders(resource.data.restaurantId)
+        && validRestaurantTable(request.resource.data, tableId)
+        && request.resource.data.restaurantId == resource.data.restaurantId
+        && request.resource.data.code == resource.data.code
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "name",
+          "seats",
+          "isActive",
+          "updatedAt"
+        ])
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    function validPromotion(data, promotionId) {
+      return data.keys().hasOnly([
+          "id",
+          "restaurantId",
+          "title",
+          "description",
+          "code",
+          "discountLabel",
+          "discountType",
+          "discountValue",
+          "minimumSubtotal",
+          "maximumDiscount",
+          "isActive",
+          "createdAt",
+          "updatedAt"
+        ])
+        && data.keys().hasAll([
+          "restaurantId",
+          "title",
+          "description",
+          "code",
+          "discountLabel",
+          "isActive",
+          "createdAt"
+        ])
+        && (!("id" in data) || data.id == promotionId)
+        && validString(data.restaurantId, 1, 160)
+        && validString(data.title, 1, 160)
+        && validString(data.description, 0, 3000)
+        && validString(data.code, 0, 64)
+        && validString(data.discountLabel, 0, 160)
+        && (!("discountType" in data)
+          || data.discountType in ["percentage", "fixed"])
+        && (!("discountValue" in data)
+          || (data.discountValue is int
+            && data.discountValue >= 0
+            && data.discountValue <= 1000000000))
+        && (!("minimumSubtotal" in data)
+          || (data.minimumSubtotal is int
+            && data.minimumSubtotal >= 0
+            && data.minimumSubtotal <= 1000000000))
+        && (!("maximumDiscount" in data)
+          || (data.maximumDiscount is int
+            && data.maximumDiscount >= 0
+            && data.maximumDiscount <= 1000000000))
+        && data.isActive is bool
+        && validDate(data.createdAt)
+        && validOptionalDate(data, "updatedAt");
+    }
+
+    match /promotions/{promotionId} {
+      allow read: if hasRestaurantAccess(resource.data.restaurantId);
+      allow create: if canManagePromotions(request.resource.data.restaurantId)
+        && validPromotion(request.resource.data, promotionId)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.get("updatedAt", request.time) == request.time;
+      allow update: if canManagePromotions(resource.data.restaurantId)
+        && validPromotion(request.resource.data, promotionId)
+        && request.resource.data.restaurantId == resource.data.restaurantId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    function validServiceRequest(data, requestId) {
+      return data.keys().hasOnly([
+          "id",
+          "restaurantId",
+          "tableId",
+          "tableLabel",
+          "requestType",
+          "status",
+          "createdAt",
+          "updatedAt"
+        ])
+        && data.keys().hasAll([
+          "restaurantId",
+          "tableLabel",
+          "requestType",
+          "status",
+          "createdAt"
+        ])
+        && (!("id" in data) || data.id == requestId)
+        && validString(data.restaurantId, 1, 160)
+        && validOptionalString(data, "tableId", 160)
+        && validString(data.tableLabel, 0, 120)
+        && data.requestType in ["waiter", "check", "assistance", "water"]
+        && data.status in ["open", "acknowledged", "resolved"]
+        && validDate(data.createdAt)
+        && validOptionalDate(data, "updatedAt");
+    }
+
+    function validServiceStatusTransition(previous, next) {
+      return previous == next
+        || (previous == "open" && next in ["acknowledged", "resolved"])
+        || (previous == "acknowledged" && next == "resolved");
+    }
+
+    match /serviceRequests/{serviceRequestId} {
+      allow read: if hasRestaurantAccess(resource.data.restaurantId);
+      allow create: if canManageOrders(request.resource.data.restaurantId)
+        && validServiceRequest(request.resource.data, serviceRequestId)
+        && request.resource.data.status == "open"
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.get("updatedAt", request.time) == request.time;
+      allow update: if canManageOrders(resource.data.restaurantId)
+        && validServiceRequest(request.resource.data, serviceRequestId)
+        && request.resource.data.restaurantId == resource.data.restaurantId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "status",
+          "updatedAt"
+        ])
+        && validServiceStatusTransition(
+          resource.data.status,
+          request.resource.data.status
+        )
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    function validCustomerProfile(data, customerId) {
+      return data.keys().hasOnly([
+          "id",
+          "restaurantId",
+          "name",
+          "email",
+          "phone",
+          "visits",
+          "totalSpend",
+          "lastOrderAt",
+          "createdAt",
+          "updatedAt"
+        ])
+        && data.keys().hasAll([
+          "restaurantId",
+          "name",
+          "visits",
+          "totalSpend",
+          "createdAt"
+        ])
+        && (!("id" in data) || data.id == customerId)
+        && validString(data.restaurantId, 1, 160)
+        && validString(data.name, 0, 160)
+        && validOptionalString(data, "email", 320)
+        && validOptionalString(data, "phone", 64)
+        && data.visits is int
+        && data.visits >= 0
+        && data.visits <= 100000000
+        && data.totalSpend is number
+        && data.totalSpend >= 0
+        && data.totalSpend <= 1000000000000
+        && validOptionalDate(data, "lastOrderAt")
+        && validDate(data.createdAt)
+        && validOptionalDate(data, "updatedAt");
+    }
+
+    match /customerProfiles/{customerId} {
+      // The staff order form probes a deterministic customer document before
+      // deciding whether to create or update it. An authenticated caller may
+      // learn that a document does not exist, but existing customer PII remains
+      // scoped to restaurant operators with order permissions.
+      allow get: if (
+          isSignedIn()
+          && !exists(
+            /databases/$(database)/documents/customerProfiles/$(customerId)
+          )
+        )
+        || canManageOrders(resource.data.restaurantId);
+      allow list: if canManageOrders(resource.data.restaurantId);
+      allow create: if canManageOrders(request.resource.data.restaurantId)
+        && validCustomerProfile(request.resource.data, customerId)
+        && request.resource.data.visits == 0
+        && request.resource.data.totalSpend == 0
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.get("updatedAt", request.time) == request.time;
+      allow update: if canManageOrders(resource.data.restaurantId)
+        && validCustomerProfile(request.resource.data, customerId)
+        && request.resource.data.restaurantId == resource.data.restaurantId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Restaurant orders
+    // -------------------------------------------------------------------------
+
+    function validLegacyStaffOrderItem(item) {
+      return item is map
+        && item.keys().hasOnly(["dishId", "name", "quantity", "price"])
+        && item.keys().hasAll(["dishId", "name", "quantity", "price"])
+        && validString(item.dishId, 1, 160)
+        && validString(item.name, 1, 160)
+        && item.quantity is int
+        && item.quantity >= 1
+        && item.quantity <= 20
+        && item.price is number
+        && item.price >= 0
+        && item.price <= 10000000;
+    }
+
+    function validOrderAmounts(amounts) {
+      return amounts is map
+        && amounts.keys().hasOnly([
+          "currency",
+          "subtotal",
+          "tax",
+          "serviceFee",
+          "discount",
+          "tip",
+          "platformFee",
+          "total"
+        ])
+        && amounts.keys().hasAll([
+          "currency",
+          "subtotal",
+          "tax",
+          "serviceFee",
+          "discount",
+          "tip",
+          "platformFee",
+          "total"
+        ])
+        && validString(amounts.currency, 3, 8)
+        && amounts.subtotal is int
+        && amounts.subtotal >= 0
+        && amounts.tax is int
+        && amounts.tax >= 0
+        && amounts.serviceFee is int
+        && amounts.serviceFee >= 0
+        && amounts.discount is int
+        && amounts.discount >= 0
+        && amounts.tip is int
+        && amounts.tip >= 0
+        && amounts.platformFee is int
+        && amounts.platformFee >= 0
+        && amounts.total is int
+        && amounts.total >= 0;
+    }
+
+    function validOrderPayment(payment) {
+      return payment is map
+        && payment.keys().hasOnly([
+          "provider",
+          "channel",
+          "status",
+          "connectedAccountId",
+          "paymentIntentId",
+          "latestChargeId",
+          "paymentMethodType",
+          "amountAuthorized",
+          "amountCaptured",
+          "amountRefunded",
+          "failureCode",
+          "failureMessage",
+          "paidAt",
+          "failedAt",
+          "refundedAt"
+        ])
+        && payment.keys().hasAll([
+          "provider",
+          "channel",
+          "status",
+          "connectedAccountId"
+        ])
+        && payment.provider == "stripe"
+        && payment.channel == "web"
+        && payment.status in [
+          "not_required",
+          "awaiting_payment",
+          "processing",
+          "paid",
+          "failed",
+          "cancelled",
+          "partially_refunded",
+          "refunded"
+        ]
+        && validString(payment.connectedAccountId, 1, 160)
+        && validOptionalString(payment, "paymentIntentId", 160)
+        && validOptionalString(payment, "latestChargeId", 160)
+        && validOptionalString(payment, "paymentMethodType", 80)
+        && validOptionalString(payment, "failureCode", 120)
+        && validOptionalString(payment, "failureMessage", 500)
+        && (!("amountAuthorized" in payment)
+          || (payment.amountAuthorized is int && payment.amountAuthorized >= 0))
+        && (!("amountCaptured" in payment)
+          || (payment.amountCaptured is int && payment.amountCaptured >= 0))
+        && (!("amountRefunded" in payment)
+          || (payment.amountRefunded is int && payment.amountRefunded >= 0))
+        && validOptionalDate(payment, "paidAt")
+        && validOptionalDate(payment, "failedAt")
+        && validOptionalDate(payment, "refundedAt");
+    }
+
+    function validOrderCustomer(customer) {
+      return customer is map
+        && customer.keys().hasOnly(["name", "email", "phone"])
+        && validOptionalString(customer, "name", 160)
+        && validOptionalString(customer, "email", 320)
+        && validOptionalString(customer, "phone", 64);
+    }
+
+    function validOrder(data, orderId) {
+      return data.keys().hasOnly([
+          "id",
+          "restaurantId",
+          "orderNumber",
+          "type",
+          "status",
+          "tableId",
+          "tableLabel",
+          "customerId",
+          "customerName",
+          "customerEmail",
+          "customerPhone",
+          "items",
+          "subtotal",
+          "source",
+          "orderType",
+          "locationId",
+          "customer",
+          "amounts",
+          "payment",
+          "fulfillmentStatus",
+          "requestId",
+          "checkoutTokenHash",
+          "expiresAt",
+          "submittedAt",
+          "createdAt",
+          "updatedAt"
+        ])
+        && data.keys().hasAll([
+          "restaurantId",
+          "orderNumber",
+          "type",
+          "status",
+          "customerName",
+          "items",
+          "subtotal",
+          "createdAt"
+        ])
+        && (!("id" in data) || data.id == orderId)
+        && validString(data.restaurantId, 1, 160)
+        && validString(data.orderNumber, 1, 80)
+        && data.type in ["pickup", "table"]
+        && data.status in [
+          "new",
+          "preparing",
+          "ready",
+          "ready_for_checkout",
+          "paid",
+          "completed",
+          "cancelled",
+          "abandoned"
+        ]
+        && validOptionalString(data, "tableId", 160)
+        && validOptionalString(data, "tableLabel", 160)
+        && validOptionalString(data, "customerId", 200)
+        && validString(data.customerName, 0, 160)
+        && validOptionalString(data, "customerEmail", 320)
+        && validOptionalString(data, "customerPhone", 64)
+        && data.items is list
+        && data.items.size() >= 1
+        && data.items.size() <= 30
+        && data.subtotal is number
+        && data.subtotal >= 0
+        && data.subtotal <= 1000000000
+        && (!("source" in data) || data.source in ["customer_qr", "staff"])
+        && (!("orderType" in data) || data.orderType in ["dine_in", "pickup"])
+        && validOptionalString(data, "locationId", 160)
+        && (!("customer" in data) || validOrderCustomer(data.customer))
+        && (!("amounts" in data) || validOrderAmounts(data.amounts))
+        && (!("payment" in data) || validOrderPayment(data.payment))
+        && (!("fulfillmentStatus" in data)
+          || data.fulfillmentStatus in [
+            "draft",
+            "submitted",
+            "accepted",
+            "preparing",
+            "ready",
+            "served",
+            "completed",
+            "cancelled",
+            "expired"
+          ])
+        && validOptionalString(data, "requestId", 160)
+        && validOptionalString(data, "checkoutTokenHash", 160)
+        && validOptionalDate(data, "expiresAt")
+        && validOptionalDate(data, "submittedAt")
+        && validDate(data.createdAt)
+        && validOptionalDate(data, "updatedAt");
+    }
+
+    function validLegacyStaffOrderCreate(orderId) {
+      let data = request.resource.data;
+      return validOrder(data, orderId)
+        && data.status == "new"
+        && (!("source" in data) || data.source == "staff")
+        && !("amounts" in data)
+        && !("payment" in data)
+        && !("customer" in data)
+        && !("fulfillmentStatus" in data)
+        && !("requestId" in data)
+        && !("checkoutTokenHash" in data)
+        && !("expiresAt" in data)
+        && !("submittedAt" in data)
+        && data.items.size() == 1
+        && validLegacyStaffOrderItem(data.items[0])
+        && data.createdAt == request.time
+        && data.get("updatedAt", request.time) == request.time;
+    }
+
+    function legacyFulfillment(status) {
+      return status == "new" ? "submitted"
+        : status == "preparing" ? "preparing"
+        : status == "ready" ? "ready"
+        : status == "ready_for_checkout" ? "served"
+        : status == "paid" ? "served"
+        : status == "completed" ? "completed"
+        : status == "cancelled" ? "cancelled"
+        : "expired";
+    }
+
+    function fulfillment(data) {
+      return data.get("fulfillmentStatus", legacyFulfillment(data.status));
+    }
+
+    function validLegacyStatusTransition(previous, next) {
+      return previous == next
+        || (previous == "new"
+          && next in ["preparing", "cancelled", "abandoned"])
+        || (previous == "preparing"
+          && next in ["ready", "cancelled", "abandoned"])
+        || (previous == "ready"
+          && next in ["ready_for_checkout", "cancelled", "abandoned"])
+        || (previous == "ready_for_checkout"
+          && next in ["paid", "completed", "cancelled", "abandoned"])
+        || (previous == "paid"
+          && next in ["completed", "cancelled", "abandoned"]);
+    }
+
+    function validFulfillmentTransition(previous, next) {
+      return previous == next
+        || (previous == "draft"
+          && next in ["submitted", "cancelled", "expired"])
+        || (previous == "submitted"
+          && next in ["accepted", "preparing", "cancelled"])
+        || (previous == "accepted"
+          && next in ["preparing", "cancelled"])
+        || (previous == "preparing"
+          && next in ["ready", "cancelled"])
+        || (previous == "ready"
+          && next in ["served", "completed", "cancelled"])
+        || (previous == "served"
+          && next in ["completed", "cancelled"]);
+    }
+
+    function statusMatchesFulfillment(status, fulfillmentStatus) {
+      return (fulfillmentStatus in ["draft", "submitted", "accepted"]
+          && status == "new")
+        || (fulfillmentStatus == "preparing" && status == "preparing")
+        || (fulfillmentStatus == "ready" && status == "ready")
+        || (fulfillmentStatus == "served"
+          && status in ["ready_for_checkout", "paid"])
+        || (fulfillmentStatus == "completed" && status == "completed")
+        || (fulfillmentStatus == "cancelled" && status == "cancelled")
+        || (fulfillmentStatus == "expired" && status == "abandoned");
+    }
+
+    function validOrderStatusUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let previousFulfillment = fulfillment(resource.data);
+      let nextFulfillment = fulfillment(request.resource.data);
+      // Orders containing online-payment state are created and reconciled only
+      // by the Admin SDK. Revalidating every immutable nested field here can
+      // exceed Firestore's rule-expression budget. The narrow diff is the
+      // security boundary: browser operators may change only kitchen state.
+      return changed.hasOnly(["status", "fulfillmentStatus", "updatedAt"])
+        && request.resource.data.status in [
+          "new",
+          "preparing",
+          "ready",
+          "ready_for_checkout",
+          "paid",
+          "completed",
+          "cancelled",
+          "abandoned"
+        ]
+        && nextFulfillment in [
+          "draft",
+          "submitted",
+          "accepted",
+          "preparing",
+          "ready",
+          "served",
+          "completed",
+          "cancelled",
+          "expired"
+        ]
+        && validLegacyStatusTransition(
+          resource.data.status,
+          request.resource.data.status
+        )
+        && validFulfillmentTransition(
+          previousFulfillment,
+          nextFulfillment
+        )
+        && (!("payment" in resource.data)
+          || statusMatchesFulfillment(
+            request.resource.data.status,
+            nextFulfillment
+          ))
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    match /restaurantOrders/{orderId} {
+      allow read: if hasRestaurantAccess(resource.data.restaurantId);
+      allow create: if canManageOrders(request.resource.data.restaurantId)
+        && validLegacyStaffOrderCreate(orderId);
+      allow update: if request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(["status", "fulfillmentStatus", "updatedAt"])
+        && canManageOrders(resource.data.restaurantId)
+        && request.resource.data.restaurantId == resource.data.restaurantId
+        && validOrderStatusUpdate();
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Analytics, subscriptions, and delegates
+    // -------------------------------------------------------------------------
+
+    match /analytics/{eventId} {
+      allow read: if canViewAnalytics(resource.data.restaurantId);
+      allow write: if false;
+    }
+
+    match /subscriptions/{subscriptionId} {
+      allow read: if isSignedIn()
+        && resource.data.userId == request.auth.uid;
+      allow write: if false;
+    }
+
+    match /delegateAccess/{delegateId} {
+      allow read: if isSignedIn()
+        && (
+          resource.data.ownerId == request.auth.uid
+          || resource.data.delegateUserId == request.auth.uid
+        );
+      allow write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Explicitly server-only collections
+    // -------------------------------------------------------------------------
+    // These explicit denials are intentionally redundant with the final
+    // default-deny rule. They make payment/email boundaries reviewable and
+    // prevent future broad matches from accidentally exposing them.
+
+    match /mail/{mailId} {
+      allow read, write: if false;
+    }
+
+    match /stripeWebhookEvents/{eventId} {
+      allow read, write: if false;
+    }
+
+    match /stripeConnectedAccounts/{accountId} {
+      allow read, write: if false;
+    }
+
+    match /stripeAccountOwners/{accountId} {
+      allow read, write: if false;
+    }
+
+    match /orderCheckoutRequests/{requestId} {
+      allow read, write: if false;
+    }
+
+    match /paymentIdempotency/{requestId} {
+      allow read, write: if false;
+    }
+
+    match /rateLimits/{limitId} {
+      allow read, write: if false;
+    }
+
+    match /checkoutRateLimits/{limitId} {
+      allow read, write: if false;
+    }
+
+    match /analyticsRateLimits/{limitId} {
+      allow read, write: if false;
+    }
+
+    match /paymentRefunds/{operationId} {
+      allow read, write: if false;
+    }
+
+    match /auditLogs/{logId} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

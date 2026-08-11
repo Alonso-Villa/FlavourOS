@@ -1,0 +1,119 @@
+# Settings for Backend (on Cloud Run).
+# See https://firebase.google.com/docs/app-hosting/configure#cloud-run
+runConfig:
+  minInstances: 0
+  # maxInstances: 100
+  # concurrency: 80
+  # cpu: 1
+  # memoryMiB: 512
+
+env:
+  - variable: NEXT_PUBLIC_APP_URL
+    value: https://flavouros.com
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: NEXT_PUBLIC_FIREBASE_API_KEY
+    value: AIzaSyBnHhGAnIeuKRE6RbqgHtoJ0kdvUTblslc
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN
+    value: menuflow-e3fd2.firebaseapp.com
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: NEXT_PUBLIC_FIREBASE_PROJECT_ID
+    value: menuflow-e3fd2
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET
+    value: menuflow-e3fd2.firebasestorage.app
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID
+    value: "184536915633"
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: NEXT_PUBLIC_FIREBASE_APP_ID
+    value: 1:184536915633:web:1c48639df895ffe1774c90
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: NEXT_PUBLIC_FIREBASE_MEASUREMENT_ID
+    value: G-4YZB02WEGZ
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY
+    value: pk_live_51OmJtBErS4BEreV5UhzYaKOFcnSh7rBR8JhZVHxdoMOdASgGpvv5K7DR5iJObdGIJiMS6eHWhuI1DaiaaCQTi7nB006QQHO4DH
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: STRIPE_STARTER_PRICE_ID
+    value: price_1Tu0upErS4BEreV52qujE2us
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: STRIPE_GROWTH_PRICE_ID
+    value: price_1Tu0upErS4BEreV5u7av1HiB
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: STRIPE_PREMIUM_PRICE_ID
+    value: price_1Tu0upErS4BEreV5e5DDu7dx
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: STRIPE_PARTNER_PRICE_ID
+    value: price_1Tu0upErS4BEreV5ofqPqFK5
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: STRIPE_CONNECT_REFRESH_URL
+    value: https://flavouros.com/dashboard/operations?stripe=refresh
+    availability:
+      - RUNTIME
+  - variable: STRIPE_CONNECT_RETURN_URL
+    value: https://flavouros.com/dashboard/operations?stripe=return
+    availability:
+      - RUNTIME
+  - variable: FLAVOUROS_PLATFORM_FEE_BPS
+    value: "50"
+    availability:
+      - RUNTIME
+  - variable: FLAVOUROS_MINIMUM_PLATFORM_FEE_CENTS
+    value: "0"
+    availability:
+      - RUNTIME
+  - variable: STRIPE_SECRET_KEY
+    secret: stripeSecretKey
+    availability:
+      - RUNTIME
+  - variable: STRIPE_WEBHOOK_SECRET
+    secret: stripeWebhookSecret
+    availability:
+      - RUNTIME
+  - variable: STRIPE_CONNECT_WEBHOOK_SECRET
+    secret: stripeConnectWebhookSecret
+    availability:
+      - RUNTIME
+  - variable: ORDER_CLEANUP_SECRET
+    secret: orderCleanupSecret
+    availability:
+      - RUNTIME
+  - variable: OPENAI_API_KEY
+    secret: openaiApiKey
+    availability:
+      - RUNTIME
+  - variable: OPENAI_RESPONSES_MODEL
+    value: gpt-4.1-mini
+    availability:
+      - RUNTIME
+  - variable: OPENAI_CONCIERGE_MODEL
+    value: gpt-4.1-mini
+    availability:
+      - RUNTIME
